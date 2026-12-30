@@ -1234,11 +1234,13 @@ __global__ void k_moe_stage2_topk_gu_shdn_m1_mma(const uint8_t* __restrict__ gat
         pdl_wait();
         __shared__ int32_t sm_ids[kTopK];
         moe_topk8_inline<64>(router_logits, sm_ids, topk_ids, topk_w, bid == 0);
-        constexpr int RB_PER_EXP = GU_CTAS / kTopK; // 8 @k16 (128 CTAs), 16 @k8
-        const int slot = bid / RB_PER_EXP;
-        const int rb   = bid - slot * RB_PER_EXP;
-        // k16: RB halves, so each warp loops 2 row-blocks to cover all 512 rows/expert.
-        for (int wr = (rb * 2 + wid) * 16; wr < kMoeFF; wr += RB_PER_EXP * 2 * 16) {
+        // Balanced CTA->slot map (k24: 128 CTAs = 8 slots x6 + 16 slots x5; plain
+        // bid/(GU/kTopK) would give slot 24/25 -> sm_ids OOB). Each slot's warps
+        // stride over the 32 row-blocks of 16 rows, covering all 512 rows once.
+        const int slot   = bid % kTopK;
+        const int rb     = bid / kTopK;
+        const int rb_cnt = GU_CTAS / kTopK + ((slot < GU_CTAS % kTopK) ? 1 : 0);
+        for (int wr = (rb * 2 + wid) * 16; wr < kMoeFF; wr += rb_cnt * 2 * 16) {
             moe_nvfp4_gu_m1_v8_warp(gate_up_codes, gate_up_scales, gate_s2, up_s2,
                                     x_f16, sm_ids, inter_f16, slot, wr, lane);
         }
@@ -1326,12 +1328,14 @@ __global__ void k_moe_stage2_topk_gu_shdn_m1(const uint8_t* __restrict__ gate_up
         pdl_wait();
         __shared__ int32_t sm_ids[kTopK];
         moe_topk8_inline<THREADS>(router_logits, sm_ids, topk_ids, topk_w, bid == 0);
-        constexpr int RB_PER_EXP = GU_CTAS / kTopK;       // k16: 4 (GU=64) or 8 (GU=128); k8: 8/16
-        constexpr int WPB        = THREADS / 32;          // 4 (for 128t) or 2 (for 64t)
-        const int slot = bid / RB_PER_EXP;                // 0..kTopK-1
-        const int rb   = bid - slot * RB_PER_EXP;
-        // k16: RB halves, loop row-blocks so all 512 rows/expert are covered.
-        for (int wr = (rb * WPB + wid) * 16; wr < kMoeFF; wr += RB_PER_EXP * WPB * 16) {
+        constexpr int WPB = THREADS / 32;                 // 4 (for 128t) or 2 (for 64t)
+        // Balanced CTA->slot map (k24: GU=64 -> 16 slots x3 + 8 slots x2 CTAs;
+        // GU=128 -> 8x6 + 16x5). Plain bid/(GU/kTopK) truncates and overflows slot.
+        const int slot   = bid % kTopK;                   // 0..kTopK-1
+        const int rb     = bid / kTopK;
+        const int rb_cnt = GU_CTAS / kTopK + ((slot < GU_CTAS % kTopK) ? 1 : 0);
+        // Each slot's rb_cnt*WPB warps stride over 32 row-blocks: 512 rows exactly once.
+        for (int wr = (rb * WPB + wid) * 16; wr < kMoeFF; wr += rb_cnt * WPB * 16) {
             moe_nvfp4_gu_m1_v8_warp(gate_up_codes, gate_up_scales, gate_s2, up_s2,
                                     x_f16, sm_ids, inter_f16, slot, wr, lane);
         }
@@ -1383,10 +1387,11 @@ __global__ void k_moe_stage2_gu_shdn_m1(const uint8_t* __restrict__ gate_up_code
     const int lane = threadIdx.x & 31;
 
     if (bid < 64) {
-        constexpr int RB_PER_EXP = 64 / kTopK; // 4 @k16, 8 @k8
-        const int slot = bid / RB_PER_EXP;     // 0..kTopK-1
-        const int rb   = bid - slot * RB_PER_EXP;
-        for (int wr = (rb * 4 + wid) * 16; wr < kMoeFF; wr += RB_PER_EXP * 4 * 16) {
+        // Balanced CTA->slot map (k24: 16 slots x3 + 8 slots x2 CTAs; 64/24 truncates).
+        const int slot   = bid % kTopK;        // 0..kTopK-1
+        const int rb     = bid / kTopK;
+        const int rb_cnt = 64 / kTopK + ((slot < 64 % kTopK) ? 1 : 0);
+        for (int wr = (rb * 4 + wid) * 16; wr += rb_cnt * 4 * 16) {
             moe_nvfp4_gu_m1_v8_warp(gate_up_codes, gate_up_scales, gate_s2, up_s2,
                                     x_f16, topk_ids, inter_f16, slot, wr, lane);
         }

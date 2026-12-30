@@ -62,18 +62,21 @@ constexpr int kIdxTopBlocks  = kIdxBudget / kIdxCompRatio;   // 512
 
 // Sparse MoE + Shared Expert
 constexpr int kExperts       = 256;
-// MoE routed experts activated per token. Model was TRAINED with top-8; raising to 16
-// (~3B -> ~4B activated params) is an inference-time knob. Set back to 8 to restore
-// exact stock behavior (all kernels/buffers below are kTopK-generic).
-constexpr int kTopK          = 16;
+// MoE routed experts activated per token. Model was TRAINED with top-8; raising k is an
+// inference-time knob (k=16 -> ~4B activated params, k=24 -> ~4.9B). Set back to 8 to
+// restore exact stock behavior (all kernels/buffers below are kTopK-generic; stage2 GU
+// CTA->slot mapping is balanced for k not dividing GU_CTAS, e.g. 128/24 and 64/24).
+constexpr int kTopK          = 24;
 constexpr int kTopKTrain     = 8;   // training-time top-k (alpha-norm reference)
 // Token-alpha norm correction: renormalize by sum of top-kTopKTrain probs instead of
 // sum of top-kTopK, so the original top-8 keep their trained coefficients and experts
-// 9..16 stack on top (equiv. scaling renormalized weights by alpha=sum16/sum8).
+// 9..kTopK stack on top (equiv. scaling renormalized weights by alpha=sumK/sum8).
 // Without it, plain renormalization dilutes top-8 weights and quality drops.
 constexpr bool kMoeTopkAlpha = true;
 constexpr int kMoeNormK      = (kMoeTopkAlpha && kTopK > kTopKTrain) ? kTopKTrain : kTopK;
-static_assert(kTopK == 8 || kTopK == 16, "MoE kernels assume kTopK in {8,16}");
+static_assert(kTopK == 8 || kTopK == 16 || kTopK == 24, "MoE kernels assume kTopK in {8,16,24}");
+static_assert(kTopK % 8 == 0, "down_m1 pass loops assume kTopK divisible by 8");
+static_assert(kTopK % 4 == 0, "gather_combine group loops assume kTopK divisible by 4");
 constexpr int kMoeFF         = 512;
 constexpr int kSharedFF      = 512;
 
@@ -144,7 +147,7 @@ constexpr int kMaxTreeNodes         = 16; // DDTree compact tree budget up to 16
 constexpr int kMaxVerifyToks        = kMaxSlots * kDfBlock; // 64 (B*N <= 64 -> 0 extra logit/GDN-trace VRAM!)
 constexpr int kMaxChunk             = 20480;
 constexpr size_t kFp8ScratchBytes   = 368ull << 20;  // 368 MiB covers X_fp8 + odd-T Y_tmp (360 MiB peak) & QSA merged KVIQK (201 MiB) up to T=20480
-constexpr size_t kSharedBigBytes    = 1728ull << 20; // 1728 MiB: kTopK=16 doubles n_pairs-proportional MoE Mode 9 workspace (dn_out alone 1.25 GiB @ T=20480); was 960 MiB @ top-8. PLE alias uses 721 MiB. If VRAM-tight, PICO_MAX_CHUNK=10240 halves prefill workspace need.
+constexpr size_t kSharedBigBytes    = 2944ull << 20; // 2944 MiB @ kTopK=24, T=20480 (n_pairs=491520): worst layout is Mode 8 = off0 22.5 + dn_out 1920 + x_codes 480 + x_scales 64 + chunk inter/gu ~320 = ~2806 MiB; Mode 9 (default) ~2248 MiB, Mode 5 ~2708 MiB. Was 1728 MiB @ k16, 960 MiB @ top-8. PLE alias uses 721 MiB. If VRAM-tight, PICO_MAX_CHUNK=10240 halves prefill workspace need.
 constexpr int kQsaSplits            = 14; // Exact 2.0 waves on 14-SM Thor for dim3(14, 2) = 28 CTAs!
 constexpr int kDfSplits      = 14; // Exact 2.0 waves on 14-SM Thor for dim3(14, 2) = 28 CTAs!
 constexpr int kMaxSampleTopK = 256;
