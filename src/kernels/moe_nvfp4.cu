@@ -1391,7 +1391,7 @@ __global__ void k_moe_stage2_gu_shdn_m1(const uint8_t* __restrict__ gate_up_code
         const int slot   = bid % kTopK;        // 0..kTopK-1
         const int rb     = bid / kTopK;
         const int rb_cnt = 64 / kTopK + ((slot < 64 % kTopK) ? 1 : 0);
-        for (int wr = (rb * 4 + wid) * 16; wr += rb_cnt * 4 * 16) {
+        for (int wr = (rb * 4 + wid) * 16; wr < kMoeFF; wr += rb_cnt * 4 * 16) {
             moe_nvfp4_gu_m1_v8_warp(gate_up_codes, gate_up_scales, gate_s2, up_s2,
                                     x_f16, topk_ids, inter_f16, slot, wr, lane);
         }
