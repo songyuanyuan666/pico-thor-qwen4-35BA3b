@@ -62,7 +62,18 @@ constexpr int kIdxTopBlocks  = kIdxBudget / kIdxCompRatio;   // 512
 
 // Sparse MoE + Shared Expert
 constexpr int kExperts       = 256;
-constexpr int kTopK          = 8;
+// MoE routed experts activated per token. Model was TRAINED with top-8; raising to 16
+// (~3B -> ~4B activated params) is an inference-time knob. Set back to 8 to restore
+// exact stock behavior (all kernels/buffers below are kTopK-generic).
+constexpr int kTopK          = 16;
+constexpr int kTopKTrain     = 8;   // training-time top-k (alpha-norm reference)
+// Token-alpha norm correction: renormalize by sum of top-kTopKTrain probs instead of
+// sum of top-kTopK, so the original top-8 keep their trained coefficients and experts
+// 9..16 stack on top (equiv. scaling renormalized weights by alpha=sum16/sum8).
+// Without it, plain renormalization dilutes top-8 weights and quality drops.
+constexpr bool kMoeTopkAlpha = true;
+constexpr int kMoeNormK      = (kMoeTopkAlpha && kTopK > kTopKTrain) ? kTopKTrain : kTopK;
+static_assert(kTopK == 8 || kTopK == 16, "MoE kernels assume kTopK in {8,16}");
 constexpr int kMoeFF         = 512;
 constexpr int kSharedFF      = 512;
 
@@ -133,7 +144,7 @@ constexpr int kMaxTreeNodes         = 16; // DDTree compact tree budget up to 16
 constexpr int kMaxVerifyToks        = kMaxSlots * kDfBlock; // 64 (B*N <= 64 -> 0 extra logit/GDN-trace VRAM!)
 constexpr int kMaxChunk             = 20480;
 constexpr size_t kFp8ScratchBytes   = 368ull << 20;  // 368 MiB covers X_fp8 + odd-T Y_tmp (360 MiB peak) & QSA merged KVIQK (201 MiB) up to T=20480
-constexpr size_t kSharedBigBytes    = 960ull << 20;  // 960 MiB shared across MoE Mode 9 (810.5 MiB default / 938 MiB K_lg=1), PLE (721 MiB), GDN WY & QSA
+constexpr size_t kSharedBigBytes    = 1728ull << 20; // 1728 MiB: kTopK=16 doubles n_pairs-proportional MoE Mode 9 workspace (dn_out alone 1.25 GiB @ T=20480); was 960 MiB @ top-8. PLE alias uses 721 MiB. If VRAM-tight, PICO_MAX_CHUNK=10240 halves prefill workspace need.
 constexpr int kQsaSplits            = 14; // Exact 2.0 waves on 14-SM Thor for dim3(14, 2) = 28 CTAs!
 constexpr int kDfSplits      = 14; // Exact 2.0 waves on 14-SM Thor for dim3(14, 2) = 28 CTAs!
 constexpr int kMaxSampleTopK = 256;
