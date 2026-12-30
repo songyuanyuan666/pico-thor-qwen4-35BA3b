@@ -304,7 +304,7 @@ public:
             trigger_reason_ = "exact_cycle";
             return true;
         }
-        if (think_tokens_ >= 1536 && (think_tokens_ & 31) == 0 && check_low_diversity_loop()) {
+        if (think_tokens_ >= 1024 && (think_tokens_ & 31) == 0 && check_low_diversity_loop()) {
             trigger_reason_ = "low_diversity_loop";
             return true;
         }
@@ -359,7 +359,7 @@ private:
     bool check_exact_cycle() const {
         const int n = static_cast<int>(raw_ring_.size());
         if (n < 32) return false;
-        const int max_p = std::min(80, n / 3);
+        const int max_p = std::min(160, n / 3); // long-period verbatim cycles (p up to 160) too
         for (int p = 1; p <= max_p; ++p) {
             // Fast first-token filter
             if (raw_ring_[static_cast<size_t>(n - 1)] != raw_ring_[static_cast<size_t>(n - 1 - p)]) continue;
@@ -429,7 +429,7 @@ private:
     bool check_norm_template_cycle() const {
         const int n = static_cast<int>(norm_ring_.size());
         if (n < 56) return false;
-        const int max_p = std::min(48, n / 8);
+        const int max_p = std::min(64, n / 8); // longer enum templates (ring holds 768)
         for (int p = 2; p <= max_p; ++p) {
             if (norm_ring_[static_cast<size_t>(n - 1)] != norm_ring_[static_cast<size_t>(n - 1 - p)]) continue;
             bool has_digit = false;
