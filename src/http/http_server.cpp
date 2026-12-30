@@ -146,9 +146,10 @@ int32_t resolve_default_reasoning_budget(const std::string& eff) {
         return eff_override ? eff_cap : 0;
     }
     if (eff_cap > 0) {
-        // Global cap (default 6144) bounds every tier unless the tier's own env override
-        // is set explicitly (e.g. PICO_EFFORT_BUDGET_XHIGH=32768 restores deep thinking).
-        if (!eff_override && global_cap > 0) {
+        // Global cap (default 6144) bounds low/high unless the tier's own env override
+        // is set explicitly. xhigh is an explicit deep-thinking request: its tier
+        // budget (default 12288) applies without needing an env override.
+        if (!eff_override && global_cap > 0 && eff != "xhigh") {
             return std::min(global_cap, eff_cap);
         }
         return eff_cap;
