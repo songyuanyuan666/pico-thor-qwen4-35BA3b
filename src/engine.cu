@@ -7019,7 +7019,7 @@ bool Engine::run_kernel_selftests() {
             static const float xv_lut[4] = {0.5f, -0.5f, 1.0f, -1.0f};
             for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = __float2bfloat16(xv_lut[(i * 31 + 7) & 3]);
             std::vector<int32_t> h_tid((size_t)T * kTopK);
-            std::vector<float>   h_tw((size_t)T * kTopK, 0.125f);
+            std::vector<float>   h_tw((size_t)T * kTopK, 1.0f / kTopK);
             for (int t = 0; t < T; ++t) {
                 for (int k = 0; k < kTopK; ++k) h_tid[t * kTopK + k] = (t + k * 2) % kNE;
             }
@@ -8462,11 +8462,11 @@ void Engine::run_profile(int prefill_len) {
                 int32_t h_na = 0;
                 CUDA_CHECK(cudaMemcpy(&h_na, moe_ws_.num_active, sizeof(int32_t), cudaMemcpyDeviceToHost));
                 // Also count unique topk_ids directly in case T=4 path doesn't set num_active!
-                int32_t h_tk[32];
-                CUDA_CHECK(cudaMemcpy(h_tk, moe_ws_.topk_ids, Bp * 8 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                int32_t h_tk[4 * kTopK];
+                CUDA_CHECK(cudaMemcpy(h_tk, moe_ws_.topk_ids, Bp * kTopK * sizeof(int32_t), cudaMemcpyDeviceToHost));
                 bool seen[256] = {};
                 int uniq = 0;
-                for (int i = 0; i < Bp * 8; ++i) if (h_tk[i] >= 0 && h_tk[i] < 256 && !seen[h_tk[i]]) { seen[h_tk[i]] = true; ++uniq; }
+                for (int i = 0; i < Bp * kTopK; ++i) if (h_tk[i] >= 0 && h_tk[i] < 256 && !seen[h_tk[i]]) { seen[h_tk[i]] = true; ++uniq; }
                 sum_unique_exp += uniq;
                 if (l + 1 < kLayers && !weights_.layers[l + 1].has_ple) {
                     hc4_inject_and_mix(cublas_main_, weights_.layers[l + 1].attn_hc, ws_hyper_.as<__nv_bfloat16>(),

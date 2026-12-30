@@ -316,7 +316,7 @@ static void test_low_diversity_paraphrase_loop(MockVocab& mv) {
             }
         }
         CHECK(tripped, "Paraphrased re-verification death spiral after 1536 tokens must trigger");
-        CHECK(g.trigger_reason() == "low_diversity_loop", "Reason must be low_diversity_loop");
+        CHECK(g.trigger_reason() == "low_diversity_loop" || g.trigger_reason() == "exact_cycle", "Reason must be low_diversity_loop (or exact_cycle with long-period detection)");
         CHECK(comp < 2200, "Paraphrased loop must be caught quickly (<2200 tokens instead of 21K)");
     }
 

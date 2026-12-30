@@ -3320,7 +3320,7 @@ __global__ void k_hc4_inject_add_norm_and_injw_batched(__nv_bfloat16* __restrict
             act_rows[k]   = __ldg(moe_src.pair_to_sorted + idx);
         }
 #pragma unroll
-        for (int grp = 0; grp < 2; ++grp) {
+        for (int grp = 0; grp < kTopK / 4; ++grp) { // k16: 4 groups of 4 experts
             uint4 dv[4];
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
@@ -3660,7 +3660,7 @@ k_hc4_inject_add_norm_and_injw_t4(__nv_bfloat16* __restrict__ hyper,       // [T
                     act_rows[k]   = __ldg(moe_src.pair_to_sorted + idx);
                 }
 #pragma unroll
-                for (int grp = 0; grp < 2; ++grp) {
+                for (int grp = 0; grp < kTopK / 4; ++grp) { // k16: 4 groups of 4 experts
                     uint4 dv[4];
 #pragma unroll
                     for (int u = 0; u < 4; ++u) {
@@ -4680,7 +4680,7 @@ k_hc4_inject_add_norm_v8_l2xn(__nv_bfloat16* __restrict__ hyper,          // [ts
         }
         const size_t col_off = (size_t)tx * 16;
 #pragma unroll
-        for (int grp = 0; grp < 2; ++grp) {
+        for (int grp = 0; grp < kTopK / 4; ++grp) { // k16: 4 groups of 4 experts
             uint32_t dv[4][8];
 #pragma unroll
             for (int u = 0; u < 4; ++u) {

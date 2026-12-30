@@ -57,8 +57,8 @@ __global__ void k_moe_router_topk8(const float* __restrict__ logits, // [T, 256]
     // 2) Select exact top-8 by iterative block-max (8 rounds, zero sort overhead)
     __shared__ float sm_v[8];
     __shared__ int32_t sm_i[8];
-    __shared__ int32_t chosen_ids[8];
-    __shared__ float chosen_w[8];
+    __shared__ int32_t chosen_ids[kTopK];
+    __shared__ float chosen_w[kTopK];
     bool alive = true;
 
     for (int k = 0; k < kTopK; ++k) {
@@ -92,7 +92,7 @@ __global__ void k_moe_router_topk8(const float* __restrict__ logits, // [T, 256]
     if (e < kTopK) {
         float sum8 = 0.0f;
 #pragma unroll
-        for (int k = 0; k < kTopK; ++k) sum8 += chosen_w[k];
+        for (int k = 0; k < kMoeNormK; ++k) sum8 += chosen_w[k]; // alpha-norm: top-8 denom
         topk_ids[(size_t)t * kTopK + e] = chosen_ids[e];
         topk_w[(size_t)t * kTopK + e]   = chosen_w[e] / sum8;
     }
@@ -130,8 +130,8 @@ __global__ void k_moe_router_topk8_warp(const float* __restrict__ logits, // [T,
 #pragma unroll
     for (int i = 0; i < 8; ++i) v[i] *= inv_s;
 
-    int32_t out_i[8];
-    float out_w[8];
+    int32_t out_i[kTopK];
+    float out_w[kTopK];
     float sum8 = 0.0f;
 #pragma unroll
     for (int k = 0; k < kTopK; ++k) {
@@ -153,7 +153,7 @@ __global__ void k_moe_router_topk8_warp(const float* __restrict__ logits, // [T,
         if (wi == bi && bj >= 0) v[bj] = -FLT_MAX;
         out_i[k] = wi;
         out_w[k] = wv;
-        sum8 += wv;
+        if (k < kMoeNormK) sum8 += wv; // alpha-norm: top-8 denom
     }
     if (lane < kTopK) {
         topk_ids[(size_t)t * kTopK + lane] = out_i[lane];
@@ -248,8 +248,8 @@ __global__ void k_moe_topk8_count_scatter_fused(const float* __restrict__ logits
 
     __shared__ int32_t sm_cnt[256];
     __shared__ int32_t sm_cur[256];
-    __shared__ int32_t sm_ids[512]; // T <= 64 -> T*8 <= 512!
-    __shared__ float   sm_w[512];
+    __shared__ int32_t sm_ids[64 * kTopK]; // T <= 64 -> T*kTopK pairs
+    __shared__ float   sm_w[64 * kTopK];
     __shared__ int32_t sm_wc[8], sm_wa[8], sm_woc[8], sm_woa[8];
 
     sm_cnt[tid] = 0;
@@ -304,7 +304,7 @@ __global__ void k_moe_topk8_count_scatter_fused(const float* __restrict__ logits
         if (lane == 0) {
             float sum8 = 0.0f;
 #pragma unroll
-            for (int k = 0; k < kTopK; ++k) sum8 += chosen_w[k];
+            for (int k = 0; k < kMoeNormK; ++k) sum8 += chosen_w[k]; // alpha-norm
             const float inv8 = 1.0f / sum8;
 #pragma unroll
             for (int k = 0; k < kTopK; ++k) {
@@ -364,7 +364,7 @@ __global__ void k_moe_topk8_count_scatter_fused(const float* __restrict__ logits
         topk_ids[idx] = e;
         topk_w[idx]   = w;
         const int pos = atomicAdd(&sm_cur[e], 1);
-        sorted_tok[pos] = idx >> 3;
+        sorted_tok[pos] = idx / kTopK;
         sorted_w[pos]   = w;
         if (pair_to_sorted) pair_to_sorted[idx] = pos;
     }
@@ -1203,7 +1203,7 @@ __device__ __forceinline__ void moe_topk8_inline(const float* logits,
     if (write_global && tx < kTopK) {
         float sum8 = 0.0f;
 #pragma unroll
-        for (int k = 0; k < kTopK; ++k) sum8 += chosen_w[k];
+        for (int k = 0; k < kMoeNormK; ++k) sum8 += chosen_w[k]; // alpha-norm
         global_ids[tx] = sm_ids[tx];
         global_w[tx]   = chosen_w[tx] / sum8;
     }
@@ -1234,12 +1234,14 @@ __global__ void k_moe_stage2_topk_gu_shdn_m1_mma(const uint8_t* __restrict__ gat
         pdl_wait();
         __shared__ int32_t sm_ids[kTopK];
         moe_topk8_inline<64>(router_logits, sm_ids, topk_ids, topk_w, bid == 0);
-        constexpr int RB_PER_EXP = GU_CTAS / kTopK; // 16
+        constexpr int RB_PER_EXP = GU_CTAS / kTopK; // 8 @k16 (128 CTAs), 16 @k8
         const int slot = bid / RB_PER_EXP;
         const int rb   = bid - slot * RB_PER_EXP;
-        const int wr   = (rb * 2 + wid) * 16;
-        moe_nvfp4_gu_m1_v8_warp(gate_up_codes, gate_up_scales, gate_s2, up_s2,
-                                x_f16, sm_ids, inter_f16, slot, wr, lane);
+        // k16: RB halves, so each warp loops 2 row-blocks to cover all 512 rows/expert.
+        for (int wr = (rb * 2 + wid) * 16; wr < kMoeFF; wr += RB_PER_EXP * 2 * 16) {
+            moe_nvfp4_gu_m1_v8_warp(gate_up_codes, gate_up_scales, gate_s2, up_s2,
+                                    x_f16, sm_ids, inter_f16, slot, wr, lane);
+        }
         return;
     }
 
@@ -1324,13 +1326,15 @@ __global__ void k_moe_stage2_topk_gu_shdn_m1(const uint8_t* __restrict__ gate_up
         pdl_wait();
         __shared__ int32_t sm_ids[kTopK];
         moe_topk8_inline<THREADS>(router_logits, sm_ids, topk_ids, topk_w, bid == 0);
-        constexpr int RB_PER_EXP = GU_CTAS / kTopK;       // 8 (for 64) or 16 (for 128)
+        constexpr int RB_PER_EXP = GU_CTAS / kTopK;       // k16: 4 (GU=64) or 8 (GU=128); k8: 8/16
         constexpr int WPB        = THREADS / 32;          // 4 (for 128t) or 2 (for 64t)
-        const int slot = bid / RB_PER_EXP;                // 0..7
+        const int slot = bid / RB_PER_EXP;                // 0..kTopK-1
         const int rb   = bid - slot * RB_PER_EXP;
-        const int wr   = (rb * WPB + wid) * 16;
-        moe_nvfp4_gu_m1_v8_warp(gate_up_codes, gate_up_scales, gate_s2, up_s2,
-                                x_f16, sm_ids, inter_f16, slot, wr, lane);
+        // k16: RB halves, loop row-blocks so all 512 rows/expert are covered.
+        for (int wr = (rb * WPB + wid) * 16; wr < kMoeFF; wr += RB_PER_EXP * WPB * 16) {
+            moe_nvfp4_gu_m1_v8_warp(gate_up_codes, gate_up_scales, gate_s2, up_s2,
+                                    x_f16, sm_ids, inter_f16, slot, wr, lane);
+        }
         return;
     }
 
@@ -1379,11 +1383,13 @@ __global__ void k_moe_stage2_gu_shdn_m1(const uint8_t* __restrict__ gate_up_code
     const int lane = threadIdx.x & 31;
 
     if (bid < 64) {
-        const int slot = bid >> 3;        // 0..7
-        const int rb   = bid & 7;         // 0..7 -> 64 rows/CTA (8 * 64 = 512 exact!)
-        const int wr   = (rb * 4 + wid) * 16;
-        moe_nvfp4_gu_m1_v8_warp(gate_up_codes, gate_up_scales, gate_s2, up_s2,
-                                x_f16, topk_ids, inter_f16, slot, wr, lane);
+        constexpr int RB_PER_EXP = 64 / kTopK; // 4 @k16, 8 @k8
+        const int slot = bid / RB_PER_EXP;     // 0..kTopK-1
+        const int rb   = bid - slot * RB_PER_EXP;
+        for (int wr = (rb * 4 + wid) * 16; wr < kMoeFF; wr += RB_PER_EXP * 4 * 16) {
+            moe_nvfp4_gu_m1_v8_warp(gate_up_codes, gate_up_scales, gate_s2, up_s2,
+                                    x_f16, topk_ids, inter_f16, slot, wr, lane);
+        }
         return;
     }
 
@@ -1573,7 +1579,7 @@ __global__ void k_moe_nvfp4_down_m1_8w_v8(const uint8_t* __restrict__ down_codes
                                           const float* __restrict__ sh_gate_raw,    // [1] or nullptr
                                           __nv_bfloat16* __restrict__ out)          // [1, 2048]
 {
-    const int slot = threadIdx.x >> 5; // 0..7 -> 1 warp per routed expert!
+    const int warp_slot = threadIdx.x >> 5; // 0..7 -> warp w handles slots w, w+8, ... (k16: 2 slots)
     const int lane = threadIdx.x & 31;
     const int gid  = lane >> 2;
     const int tid  = lane & 3;
@@ -1585,6 +1591,10 @@ __global__ void k_moe_nvfp4_down_m1_8w_v8(const uint8_t* __restrict__ down_codes
     constexpr size_t kExpCode  = (size_t)kHidden * (kMoeFF / 2);
     constexpr size_t kExpScale = (size_t)kHidden * kKB;
 
+    float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll 1
+    for (int pass = 0; pass < kTopK / 8; ++pass) {
+    const int slot = warp_slot + pass * 8;
     const int e = topk_ids[slot];
     const uint8_t* ec = down_codes  + (size_t)e * kExpCode;
     const uint8_t* es = down_scales + (size_t)e * kExpScale;
@@ -1631,14 +1641,17 @@ __global__ void k_moe_nvfp4_down_m1_8w_v8(const uint8_t* __restrict__ down_codes
     }
 
     const float w_e = __ldg(down_s2 + e) * __ldg(topk_w + slot);
+    acc0 += e_acc[0] * w_e;
+    acc1 += e_acc[2] * w_e;
+    } // pass
     __shared__ float sm[8][8][2]; // 512 bytes
     if (tid == 0) {
-        sm[slot][gid][0] = e_acc[0] * w_e;
-        sm[slot][gid][1] = e_acc[2] * w_e;
+        sm[warp_slot][gid][0] = acc0;
+        sm[warp_slot][gid][1] = acc1;
     }
     __syncthreads();
 
-    if (slot == 0 && tid == 0) {
+    if (warp_slot == 0 && tid == 0) {
         float s0 = (sm[0][gid][0] + sm[1][gid][0] + sm[2][gid][0] + sm[3][gid][0])
                  + (sm[4][gid][0] + sm[5][gid][0] + sm[6][gid][0] + sm[7][gid][0]);
         float s1 = (sm[0][gid][1] + sm[1][gid][1] + sm[2][gid][1] + sm[3][gid][1])
@@ -1681,8 +1694,8 @@ __global__ void k_moe_nvfp4_down_m1_2w_v8(const uint8_t* __restrict__ down_codes
 
     float sum0 = 0.0f, sum1 = 0.0f;
 #pragma unroll 1
-    for (int ei = 0; ei < 4; ++ei) {
-        const int slot = wid * 4 + ei;
+    for (int ei = 0; ei < kTopK / 2; ++ei) { // k16: 8 experts/warp; k8: 4
+        const int slot = wid * (kTopK / 2) + ei;
         const int e = topk_ids[slot];
         const uint8_t* ec = down_codes  + (size_t)e * kExpCode;
         const uint8_t* es = down_scales + (size_t)e * kExpScale;
@@ -1783,7 +1796,10 @@ __global__ void k_moe_nvfp4_down_m1_split4_v8(const uint8_t* __restrict__ down_c
     constexpr size_t kExpScale = (size_t)kHidden * kKB;
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
 
-    const int slot = q * 2 + wid;
+    float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll 1
+    for (int pass = 0; pass < kTopK / 8; ++pass) { // k16: slots s and s+8 per warp
+    const int slot = q * 2 + wid + pass * 8;
     const int e    = topk_ids[slot];
     const uint8_t* ec  = down_codes  + (size_t)e * kExpCode;
     const uint8_t* es  = down_scales + (size_t)e * kExpScale;
@@ -1833,10 +1849,13 @@ __global__ void k_moe_nvfp4_down_m1_split4_v8(const uint8_t* __restrict__ down_c
     run_down_chunk(w0b, w1b, s0b, s1b, kv1 * 8);
 
     const float w_e = __ldg(down_s2 + e) * topk_w[slot];
+    acc0 += e_acc[0] * w_e;
+    acc1 += e_acc[2] * w_e;
+    } // pass
     __shared__ float sm[2][8][2];
     if (tid == 0) {
-        sm[wid][gid][0] = e_acc[0] * w_e;
-        sm[wid][gid][1] = e_acc[2] * w_e;
+        sm[wid][gid][0] = acc0;
+        sm[wid][gid][1] = acc1;
     }
     __syncthreads();
 
@@ -1895,7 +1914,10 @@ __global__ void k_moe_nvfp4_down_m1_split4_nosync(const uint8_t* __restrict__ do
     constexpr size_t kExpScale = (size_t)kHidden * kKB;
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
 
-    const int slot = q * 2 + wid;
+    float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll 1
+    for (int pass = 0; pass < kTopK / 8; ++pass) { // k16: slots s and s+8 per warp
+    const int slot = q * 2 + wid + pass * 8;
     const int e    = topk_ids[slot];
     const uint8_t* ec  = down_codes  + (size_t)e * kExpCode;
     const uint8_t* es  = down_scales + (size_t)e * kExpScale;
@@ -1945,10 +1967,13 @@ __global__ void k_moe_nvfp4_down_m1_split4_nosync(const uint8_t* __restrict__ do
     run_down_chunk(w0b, w1b, s0b, s1b, kv1 * 8);
 
     const float w_e = __ldg(down_s2 + e) * topk_w[slot];
+    acc0 += e_acc[0] * w_e;
+    acc1 += e_acc[2] * w_e;
+    } // pass
     __shared__ float sm[2][8][2];
     if (tid == 0) {
-        sm[wid][gid][0] = e_acc[0] * w_e;
-        sm[wid][gid][1] = e_acc[2] * w_e;
+        sm[wid][gid][0] = acc0;
+        sm[wid][gid][1] = acc1;
     }
     __syncthreads();
     if (wid == 0 && tid == 0) {
@@ -2493,8 +2518,8 @@ __global__ void k_moe_stage1b_sort_shdn_mma(const float* logits,                
         pdl_wait();
         __shared__ int32_t sm_cnt[256];
         __shared__ int32_t sm_cur[256];
-        __shared__ int32_t sm_ids[512];
-        __shared__ float   sm_w[512];
+        __shared__ int32_t sm_ids[64 * kTopK]; // T <= 64 -> T*kTopK pairs
+        __shared__ float   sm_w[64 * kTopK];
         __shared__ int32_t sm_wc[8], sm_wa[8], sm_woc[8], sm_woa[8];
 
         sm_cnt[tid] = 0;
@@ -2548,7 +2573,7 @@ __global__ void k_moe_stage1b_sort_shdn_mma(const float* logits,                
             if (lane == 0) {
                 float sum8 = 0.0f;
 #pragma unroll
-                for (int k = 0; k < kTopK; ++k) sum8 += chosen_w[k];
+                for (int k = 0; k < kMoeNormK; ++k) sum8 += chosen_w[k]; // alpha-norm
                 const float inv8 = 1.0f / sum8;
 #pragma unroll
                 for (int k = 0; k < kTopK; ++k) {
@@ -2606,7 +2631,7 @@ __global__ void k_moe_stage1b_sort_shdn_mma(const float* logits,                
             topk_ids[idx] = e;
             topk_w[idx]   = w;
             const int pos = atomicAdd(&sm_cur[e], 1);
-            sorted_tok[pos] = idx >> 3;
+            sorted_tok[pos] = idx / kTopK;
             sorted_w[pos]   = w;
             if (pair_to_sorted) pair_to_sorted[idx] = pos;
         }
@@ -4140,7 +4165,7 @@ __global__ void k_moe_gather_combine_shared_v8(const __nv_bfloat16* __restrict__
 
     const size_t col_off = (size_t)col * 16;
 #pragma unroll
-    for (int grp = 0; grp < 2; ++grp) {
+    for (int grp = 0; grp < kTopK / 4; ++grp) { // 4 experts/group; k16: 4 groups
         uint32_t dv[4][8];
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
@@ -8239,7 +8264,7 @@ __global__ void k_moe_gather_combine_f32_shared(const float* out_sorted_f32,   /
     float4 s0a = make_float4(0, 0, 0, 0), s1a = make_float4(0, 0, 0, 0);
     float4 s0b = make_float4(0, 0, 0, 0), s1b = make_float4(0, 0, 0, 0);
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kTopK / 2; ++k) {
         const int sp = pair_to_sorted[(size_t)t * kTopK + k];
         const float4* p = reinterpret_cast<const float4*>(out_sorted_f32 + (size_t)sp * kHidden);
         const float4 a = p[tx * 2 + 0], b = p[tx * 2 + 1];
@@ -8247,7 +8272,7 @@ __global__ void k_moe_gather_combine_f32_shared(const float* out_sorted_f32,   /
         s1a.x += b.x; s1a.y += b.y; s1a.z += b.z; s1a.w += b.w;
     }
 #pragma unroll
-    for (int k = 4; k < 8; ++k) {
+    for (int k = kTopK / 2; k < kTopK; ++k) {
         const int sp = pair_to_sorted[(size_t)t * kTopK + k];
         const float4* p = reinterpret_cast<const float4*>(out_sorted_f32 + (size_t)sp * kHidden);
         const float4 a = p[tx * 2 + 0], b = p[tx * 2 + 1];

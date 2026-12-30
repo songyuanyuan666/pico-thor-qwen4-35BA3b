@@ -58,9 +58,10 @@ double default_presence_penalty() {
         double v = std::strtod(raw, &end);
         if (end != raw && std::isfinite(v)) return std::clamp(v, 0.0, 2.0);
     }
-    // Safe default for code/tool/agent verbatim copying (0.0); when explicitly > 0,
-    // completion counts still reset cleanly at </think> so thinking never poisons tool calls.
-    return 0.0;
+    // Default ON (1.0) to break think-loop spirals. Verbatim-copy risk is contained:
+    // completion counts reset cleanly at </think> (engine record_pen_token), so think-phase
+    // tokens never suppress tool-call/final-answer copying. PICO_DEFAULT_PRESENCE_PENALTY=0 disables.
+    return 1.0;
 }
 
 double default_dry_multiplier() {
@@ -70,8 +71,10 @@ double default_dry_multiplier() {
         double v = std::strtod(raw, &end);
         if (end != raw && std::isfinite(v)) return std::clamp(v, 0.0, 5.0);
     }
-    // OFF by default: DRY with short allowed_length corrupts single-token digits/hex/IPs/UUIDs.
-    return 0.0;
+    // Default ON (0.8) with allowed_length=12: only >=12-token exact repeats are penalized,
+    // so single-token digits/hex/IPs/UUIDs stay safe; DRY history also resets at </think>.
+    // PICO_DEFAULT_DRY_MULTIPLIER=0 disables.
+    return 0.8;
 }
 
 double default_dry_base() {
@@ -105,19 +108,19 @@ int32_t default_dry_last_n() {
 }
 
 int32_t default_reasoning_budget() {
-    return env_nonneg_int("PICO_DEFAULT_REASONING_BUDGET", 8192);
+    return env_nonneg_int("PICO_DEFAULT_REASONING_BUDGET", 6144); // hard default cap for all effort tiers
 }
 
 int32_t default_effort_budget_low() {
-    return env_nonneg_int("PICO_EFFORT_BUDGET_LOW", 6144);
+    return env_nonneg_int("PICO_EFFORT_BUDGET_LOW", 4096);
 }
 
 int32_t default_effort_budget_high() {
-    return env_nonneg_int("PICO_EFFORT_BUDGET_HIGH", 16384);
+    return env_nonneg_int("PICO_EFFORT_BUDGET_HIGH", 6144);
 }
 
 int32_t default_effort_budget_xhigh() {
-    return env_nonneg_int("PICO_EFFORT_BUDGET_XHIGH", 32768);
+    return env_nonneg_int("PICO_EFFORT_BUDGET_XHIGH", 12288); // capped to global 6144 unless this env is set explicitly
 }
 
 int32_t resolve_default_reasoning_budget(const std::string& eff) {
@@ -143,7 +146,9 @@ int32_t resolve_default_reasoning_budget(const std::string& eff) {
         return eff_override ? eff_cap : 0;
     }
     if (eff_cap > 0) {
-        if (global_override && global_cap > 0 && !eff_override) {
+        // Global cap (default 6144) bounds every tier unless the tier's own env override
+        // is set explicitly (e.g. PICO_EFFORT_BUDGET_XHIGH=32768 restores deep thinking).
+        if (!eff_override && global_cap > 0) {
             return std::min(global_cap, eff_cap);
         }
         return eff_cap;
