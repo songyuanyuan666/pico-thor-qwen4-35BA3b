@@ -74,6 +74,27 @@ constexpr int kTopKTrain     = 8;   // training-time top-k (alpha-norm reference
 // Without it, plain renormalization dilutes top-8 weights and quality drops.
 constexpr bool kMoeTopkAlpha = true;
 constexpr int kMoeNormK      = (kMoeTopkAlpha && kTopK > kTopKTrain) ? kTopKTrain : kTopK;
+// Alpha-correction STRENGTH exponent, for tuning k>kTopKTrain quality (esp. k=24, where
+// full alpha pushes expert-branch total weight sumK/sum8 furthest from the trained state):
+//   denom = sum8 * pow(sumK/sum8, 1-kMoeAlphaExp)
+//   exp=1.0 -> denom=sum8  (full alpha, stock behavior of this fork; top-8 keep trained
+//                            coefficients, experts 9..kTopK stack on top)
+//   exp=0.5 -> denom=sqrt(sum8*sumK) (half strength; branch total = sqrt(sumK/sum8))
+//   exp=0.0 -> denom=sumK  (plain renormalization, no correction)
+// Compile-time knob: change + rebuild to A/B. No effect when kTopK<=kTopKTrain or
+// kMoeTopkAlpha=false (sum8==sumK there, denom=sumK either way).
+constexpr float kMoeAlphaExp = 1.0f;
+static_assert(kMoeAlphaExp >= 0.0f && kMoeAlphaExp <= 1.0f,
+              "kMoeAlphaExp must be in [0,1]: 1=full alpha, 0=plain renorm");
+// Effective router-renorm denominator from sum8=sum of top-kMoeNormK probs and
+// sumK=sum of all kTopK probs. Branch is compile-time (kMoeAlphaExp constexpr), so
+// exp=1/0 cost nothing and are bit-exact vs the pre-knob code; powf runs once per
+// token per layer otherwise.
+__host__ __device__ __forceinline__ float moe_alpha_denom(float sum8, float sumK) {
+    if (kMoeAlphaExp >= 1.0f) return sum8;
+    if (kMoeAlphaExp <= 0.0f) return sumK;
+    return sum8 * powf(sumK / sum8, 1.0f - kMoeAlphaExp);
+}
 static_assert(kTopK == 8 || kTopK == 16 || kTopK == 24, "MoE kernels assume kTopK in {8,16,24}");
 static_assert(kTopK % 8 == 0, "down_m1 pass loops assume kTopK divisible by 8");
 static_assert(kTopK % 4 == 0, "gather_combine group loops assume kTopK divisible by 4");

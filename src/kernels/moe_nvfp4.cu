@@ -90,11 +90,14 @@ __global__ void k_moe_router_topk8(const float* __restrict__ logits, // [T, 256]
 
     // 3) Renormalize top-8 weights (norm_topk_prob = true) and write out
     if (e < kTopK) {
-        float sum8 = 0.0f;
+        float sum8 = 0.0f, sumK = 0.0f;
 #pragma unroll
-        for (int k = 0; k < kMoeNormK; ++k) sum8 += chosen_w[k]; // alpha-norm: top-8 denom
+        for (int k = 0; k < kTopK; ++k) { // alpha-norm sums (denom via moe_alpha_denom)
+            sumK += chosen_w[k];
+            if (k < kMoeNormK) sum8 += chosen_w[k];
+        }
         topk_ids[(size_t)t * kTopK + e] = chosen_ids[e];
-        topk_w[(size_t)t * kTopK + e]   = chosen_w[e] / sum8;
+        topk_w[(size_t)t * kTopK + e]   = chosen_w[e] / moe_alpha_denom(sum8, sumK);
     }
 }
 
@@ -132,7 +135,7 @@ __global__ void k_moe_router_topk8_warp(const float* __restrict__ logits, // [T,
 
     int32_t out_i[kTopK];
     float out_w[kTopK];
-    float sum8 = 0.0f;
+    float sum8 = 0.0f, sumK = 0.0f;
 #pragma unroll
     for (int k = 0; k < kTopK; ++k) {
         float bv = -FLT_MAX;
@@ -153,11 +156,12 @@ __global__ void k_moe_router_topk8_warp(const float* __restrict__ logits, // [T,
         if (wi == bi && bj >= 0) v[bj] = -FLT_MAX;
         out_i[k] = wi;
         out_w[k] = wv;
-        if (k < kMoeNormK) sum8 += wv; // alpha-norm: top-8 denom
+        sumK += wv; // alpha-norm sums (denom via moe_alpha_denom)
+        if (k < kMoeNormK) sum8 += wv;
     }
     if (lane < kTopK) {
         topk_ids[(size_t)t * kTopK + lane] = out_i[lane];
-        topk_w[(size_t)t * kTopK + lane]   = out_w[lane] / sum8;
+        topk_w[(size_t)t * kTopK + lane]   = out_w[lane] / moe_alpha_denom(sum8, sumK);
     }
 }
 
@@ -302,10 +306,13 @@ __global__ void k_moe_topk8_count_scatter_fused(const float* __restrict__ logits
             if ((bi & 31) == lane) alive &= ~(1u << (bi >> 5));
         }
         if (lane == 0) {
-            float sum8 = 0.0f;
+            float sum8 = 0.0f, sumK = 0.0f;
 #pragma unroll
-            for (int k = 0; k < kMoeNormK; ++k) sum8 += chosen_w[k]; // alpha-norm
-            const float inv8 = 1.0f / sum8;
+            for (int k = 0; k < kTopK; ++k) { // alpha-norm sums
+                sumK += chosen_w[k];
+                if (k < kMoeNormK) sum8 += chosen_w[k];
+            }
+            const float inv8 = 1.0f / moe_alpha_denom(sum8, sumK);
 #pragma unroll
             for (int k = 0; k < kTopK; ++k) {
                 const int p = t * kTopK + k;
@@ -1201,11 +1208,14 @@ __device__ __forceinline__ void moe_topk8_inline(const float* logits,
     }
 
     if (write_global && tx < kTopK) {
-        float sum8 = 0.0f;
+        float sum8 = 0.0f, sumK = 0.0f;
 #pragma unroll
-        for (int k = 0; k < kMoeNormK; ++k) sum8 += chosen_w[k]; // alpha-norm
+        for (int k = 0; k < kTopK; ++k) { // alpha-norm sums
+            sumK += chosen_w[k];
+            if (k < kMoeNormK) sum8 += chosen_w[k];
+        }
         global_ids[tx] = sm_ids[tx];
-        global_w[tx]   = chosen_w[tx] / sum8;
+        global_w[tx]   = chosen_w[tx] / moe_alpha_denom(sum8, sumK);
     }
 }
 
@@ -2576,10 +2586,13 @@ __global__ void k_moe_stage1b_sort_shdn_mma(const float* logits,                
                 if ((bi & 31) == lane) alive &= ~(1u << (bi >> 5));
             }
             if (lane == 0) {
-                float sum8 = 0.0f;
+                float sum8 = 0.0f, sumK = 0.0f;
 #pragma unroll
-                for (int k = 0; k < kMoeNormK; ++k) sum8 += chosen_w[k]; // alpha-norm
-                const float inv8 = 1.0f / sum8;
+                for (int k = 0; k < kTopK; ++k) { // alpha-norm sums
+                    sumK += chosen_w[k];
+                    if (k < kMoeNormK) sum8 += chosen_w[k];
+                }
+                const float inv8 = 1.0f / moe_alpha_denom(sum8, sumK);
 #pragma unroll
                 for (int k = 0; k < kTopK; ++k) {
                     const int p = t * kTopK + k;
